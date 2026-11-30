@@ -25,7 +25,7 @@ for arch in arm64 x86_64; do
     -o "$build_dir/AIUsageMenu-$arch" "$source_dir/AIUsageMenu.swift"
 done
 lipo -create -output "$contents/MacOS/AIUsageMenu" "$build_dir/AIUsageMenu-arm64" "$build_dir/AIUsageMenu-x86_64"
-cp "$source_dir/codex_usage.py" "$source_dir/claude_usage.py" "$source_dir/claude_statusline.py" "$contents/Resources/"
+cp "$source_dir/codex_usage.py" "$source_dir/claude_usage.py" "$source_dir/claude_desktop.py" "$source_dir/claude_statusline.py" "$contents/Resources/"
 cat > "$contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

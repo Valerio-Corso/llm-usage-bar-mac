@@ -1,6 +1,6 @@
 # AI Usage
 
-A macOS menu bar app that shows how much of your Claude Code and Codex (ChatGPT) plan limits you have left: the 5-hour and weekly windows, with a countdown to each reset.
+A macOS menu bar app that shows how much of your Claude and Codex (ChatGPT) plan limits you have left, with a countdown when the reset time is available.
 
 | Bars layout | Numbers layout |
 | --- | --- |
@@ -14,7 +14,7 @@ A macOS menu bar app that shows how much of your Claude Code and Codex (ChatGPT)
 Requirements:
 
 - macOS 11 or later (Apple Silicon or Intel)
-- For Claude: Claude Code signed in with a Claude subscription (`claude /login`)
+- For Claude: Claude Desktop or Claude Code signed in with a Claude subscription
 - For Codex: the ChatGPT desktop app (with Codex) signed in
 - `/usr/bin/python3` (macOS offers to install it on first use)
 
@@ -28,9 +28,13 @@ To start it at login, add it in **System Settings > General > Login Items**.
 - In **Settings**, choose which services to track and the layout, and turn alerts for expiring Codex reset credits on or off.
 - A dimmed value with `⚠` means the last refresh failed. The menu says why.
 
-### Avoid Claude rate limits
+### Claude usage sources
 
-Claude's usage endpoint rate-limits busy accounts. To avoid that, let Claude Code pass its limits to the app by adding this to `~/.claude/settings.json`:
+AI Usage checks the reports Claude Desktop has already saved on your Mac and shows the source and observation time in the menu. Open **Settings → Usage** inside Claude Desktop to view your plan and give Desktop a chance to refresh its cache. **Open Claude Usage on the Web…** in the widget opens the web dashboard.
+
+Desktop's cached reports can include both percentages and reset times. For Zstandard-compressed reports, the reader can use an existing Homebrew `libzstd` in its default Apple Silicon or Intel location. The separate Desktop history file provides percentages when a recent sample is available. Both formats depend on the installed Desktop version.
+
+If you also use Claude Code, add this to `~/.claude/settings.json` to share its usage readings:
 
 ```json
 "statusLine": {"type": "command", "command": "/usr/bin/python3 '/Applications/AI Usage.app/Contents/Resources/claude_statusline.py'"}
@@ -38,9 +42,11 @@ Claude's usage endpoint rate-limits busy accounts. To avoid that, let Claude Cod
 
 Your terminal status line then also shows them, for example `5h 66% left · 7d 29% left`.
 
+The widget selects the latest usable reading for each window in the organization from Desktop's most recent history sample, or the Claude Code organization if Desktop history is unavailable. When a newer percentage is consistent with the same window, the widget keeps its last reported reset time. After 15 minutes without fresh data it tries the Claude Code network lookup when the organizations match or only Code is available. If that fails, it dims the last known values and hides each window as it expires. A sample without a known reset time expires after 15 minutes.
+
 ## Privacy
 
-- **Claude**: reads Claude Code's saved sign-in (Keychain item `Claude Code-credentials` or `~/.claude/.credentials.json`) and calls `api.anthropic.com/api/oauth/usage`.
+- **Claude** reads local usage history, two organization-specific Desktop cache entries, and Claude Code's organization and status-line reading when available. The network fallback uses Claude Code's saved sign-in (Keychain item `Claude Code-credentials` or `~/.claude/.credentials.json`) to call `api.anthropic.com/api/oauth/usage`.
 - **Codex**: asks the local Codex CLI that ships with the ChatGPT app.
 - It makes no other network requests and collects no analytics. Cached values live in `~/Library/Caches/AI Usage`.
 

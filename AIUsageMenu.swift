@@ -6,12 +6,16 @@ private struct QuotaWindow {
     let remaining: Double
     let durationMinutes: Int
     let resetDate: Date?
+    let observed: Date?
+    let source: String?
 
     init?(_ value: Any?) {
         guard let data = value as? [String: Any],
               let used = data["usedPercent"] as? Double else { return nil }
         remaining = max(0, min(100, 100 - used))
         durationMinutes = data["windowDurationMins"] as? Int ?? 0
+        observed = (data["fetchedAt"] as? Double).map(Date.init(timeIntervalSince1970:))
+        source = data["source"] as? String
         if let seconds = data["resetsAt"] as? Double {
             resetDate = Date(timeIntervalSince1970: seconds)
         } else {
@@ -56,6 +60,10 @@ private struct QuotaWindow {
         if minutes >= 60 { return String(format: "%dh%02d", minutes / 60, minutes % 60) }
         return "\(max(1, minutes))m"
     }
+
+    func isStale(at now: Date) -> Bool {
+        observed.map { now.timeIntervalSince($0) >= 15 * 60 } ?? false
+    }
 }
 
 private struct ResetCreditExpiry {
@@ -80,10 +88,11 @@ private struct ResetCreditExpiry {
 }
 
 private struct UsageSnapshot {
-    let windows: [QuotaWindow]
+    var windows: [QuotaWindow]
     let resetCreditsAvailable: Int?
     let resetCreditExpiries: [ResetCreditExpiry]
     var fetched = Date()
+    var source: String?
 
     // Values from a window that has since reset are no longer worth showing.
     func isCurrent(at now: Date) -> Bool {
@@ -129,6 +138,19 @@ private enum ProviderState {
         case let .loaded(usage): return usage
         case let .failed(_, last): return last
         }
+    }
+
+    // A five-hour reset can pass between refreshes while the weekly reading is still useful.
+    func visibleClaudeUsage(at now: Date) -> ProviderState {
+        guard var snapshot = usage else { return self }
+        snapshot.windows.removeAll { window in
+            (window.resetDate ?? (window.observed ?? snapshot.fetched).addingTimeInterval(15 * 60)) <= now
+        }
+        if case let .failed(message, _) = self {
+            return .failed(message, last: snapshot.windows.isEmpty ? nil : snapshot)
+        }
+        if snapshot.windows.isEmpty { return .failed("Waiting for a new Claude usage reading.", last: nil) }
+        return .loaded(snapshot)
     }
 }
 
@@ -193,9 +215,10 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                         self.states[provider.id] = .loaded(usage)
                         self.checkResetCreditExpiries(usage.resetCreditExpiries, for: provider)
                     case let .failure(error):
+                        // The Claude helper already selected the last reading for this organization.
+                        let prior = provider.id == Provider.claude.id ? nil : self.states[provider.id]?.usage
                         self.states[provider.id] = .failed(error.localizedDescription,
-                                                           last: (error as? UsageError)?.last
-                                                               ?? self.states[provider.id]?.usage)
+                                                           last: (error as? UsageError)?.last ?? prior)
                     }
                     self.render()
                 }
@@ -367,7 +390,8 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                 windows: windows,
                 resetCreditsAvailable: resetCreditsAvailable,
                 resetCreditExpiries: expiryData.compactMap(ResetCreditExpiry.init),
-                fetched: (json["fetchedAt"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? Date()
+                fetched: (json["fetchedAt"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? Date(),
+                source: json["source"] as? String
             )
             // A script that could not refresh may still return its last values alongside the reason.
             if let message = json["error"] as? String { throw UsageError(message, last: snapshot) }
@@ -413,7 +437,9 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         let windows = usage.windows
         let base = stale ? primary.withAlphaComponent(0.45) : primary
         let dim = base.withAlphaComponent(stale ? 0.3 : 0.6)
-        let color = { (window: QuotaWindow) in stale ? base : window.urgencyColor ?? base }
+        let color = { (window: QuotaWindow) in
+            stale || window.isStale(at: now) ? primary.withAlphaComponent(0.45) : window.urgencyColor ?? base
+        }
         let letters = Self.labelLetters(for: provider, color: base)
         let labelWidth = ceil(letters.map { $0.size().width }.max() ?? 0)
         var draws: [() -> Void] = []
@@ -514,9 +540,11 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         let now = Date()
         let menu = NSMenu()
         menu.minimumWidth = 270
+        var visibleStates = states
+        visibleStates[Provider.claude.id] = states[Provider.claude.id]?.visibleClaudeUsage(at: now)
         let urgent = providers.contains { provider in
-            guard case let .loaded(usage) = states[provider.id] else { return false }
-            return usage.windows.contains { $0.urgencyColor != nil }
+            guard case let .loaded(usage) = visibleStates[provider.id] else { return false }
+            return usage.windows.contains { !$0.isStale(at: now) && $0.urgencyColor != nil }
         }
         let darkBar = item.button?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let primary: NSColor = urgent && darkBar ? .white : .black
@@ -528,7 +556,7 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                 .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
                 .foregroundColor: NSColor.labelColor
             ]), to: menu)
-            switch states[provider.id] ?? .loading {
+            switch visibleStates[provider.id] ?? .loading {
             case .loading:
                 images.append(placeholderImage(for: provider, text: "…", color: primary))
                 descriptions.append("\(provider.name): checking usage.")
@@ -538,8 +566,10 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                 addDetail(message, to: menu)
                 if let last, last.isCurrent(at: now) {
                     images.append(statusImage(for: provider, usage: last, stale: true, primary: primary, now: now))
-                    let updated = DateFormatter.localizedString(from: last.fetched, dateStyle: .none, timeStyle: .short)
-                    addDetail("Last updated \(updated)", to: menu)
+                    if last.source == nil {
+                        let updated = DateFormatter.localizedString(from: last.fetched, dateStyle: .none, timeStyle: .short)
+                        addDetail("Last updated \(updated)", to: menu)
+                    }
                     addUsage(last, of: provider, to: menu, now: now)
                 } else {
                     images.append(placeholderImage(for: provider, text: "⚠︎", color: primary))
@@ -563,6 +593,10 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                 descriptions.append(description)
                 addUsage(usage, of: provider, to: menu, now: now)
             }
+            if provider.id == Provider.claude.id {
+                let openUsage = menu.addItem(withTitle: "Open Claude Usage on the Web…", action: #selector(openClaudeUsage), keyEquivalent: "")
+                openUsage.target = self
+            }
         }
         if providers.isEmpty {
             setStatusTitle("AI Usage")
@@ -582,6 +616,11 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
     }
 
     private func addUsage(_ usage: UsageSnapshot, of provider: Provider, to menu: NSMenu, now: Date) {
+        let sameReading = usage.windows.allSatisfy { $0.source == usage.source && $0.observed == usage.fetched }
+        if sameReading, let source = usage.source {
+            let updated = DateFormatter.localizedString(from: usage.fetched, dateStyle: .short, timeStyle: .short)
+            addDetail("\(source) · \(updated)", to: menu)
+        }
         for window in usage.windows {
             let rowParagraph = NSMutableParagraphStyle()
             rowParagraph.tabStops = [NSTextTab(textAlignment: .right, location: 230)]
@@ -594,6 +633,10 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
             row.addAttribute(.font, value: NSFont.systemFont(ofSize: 13, weight: .semibold), range: valueRange)
             addInformation(row, to: menu)
             addDetail(window.resetText, to: menu)
+            if !sameReading, let source = window.source, let observed = window.observed {
+                let date = DateFormatter.localizedString(from: observed, dateStyle: .short, timeStyle: .short)
+                addDetail("\(source) · \(date)", to: menu)
+            }
         }
         guard provider.hasResetCredits else { return }
         let resetCreditsText: String
@@ -634,6 +677,10 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         information.isEnabled = false
         information.view = view
         menu.addItem(information)
+    }
+
+    @objc private func openClaudeUsage() {
+        if let url = URL(string: "https://claude.ai/settings/usage") { NSWorkspace.shared.open(url) }
     }
 
     private func addActions(to menu: NSMenu) {
