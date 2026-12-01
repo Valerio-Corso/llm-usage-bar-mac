@@ -23,13 +23,33 @@ private struct QuotaWindow {
         }
     }
 
+    func confirmsAvailability(after exhaustedReading: Date, fetched: Date, at now: Date) -> Bool {
+        remaining > 0 && (observed ?? fetched) > exhaustedReading && isFresh(fetched: fetched, at: now)
+    }
+
     var period: String {
         if durationMinutes == 10_080 { return "7-day" }
         if durationMinutes > 0 && durationMinutes % 60 == 0 { return "\(durationMinutes / 60)-hour" }
         return "\(durationMinutes)-minute"
     }
 
-    var remainingText: String { String(format: "%.0f%%", remaining) }
+    var remainingText: String {
+        remaining > 0 && remaining < 1 ? "<1%" : String(format: "%.0f%%", remaining)
+    }
+
+    func weeklyPace(at now: Date) -> String? {
+        guard durationMinutes == 10_080, remaining > 0, let resetDate, resetDate > now else { return nil }
+        let days = resetDate.timeIntervalSince(now) / 86_400
+        if days < 1, let timeLeft = countdown(at: now) { return "\(remainingText) for the final \(timeLeft)" }
+        let perDay = remaining / days
+        let amount = perDay < 0.1 ? "<0.1%" : String(format: "%.1f%%", perDay)
+        return "Daily budget · \(amount) of weekly quota"
+    }
+
+    func isFresh(fetched: Date, at now: Date) -> Bool {
+        let age = now.timeIntervalSince(observed ?? fetched)
+        return age >= 0 && age < 15 * 60 && (resetDate.map { $0 > now } ?? true)
+    }
 
     var compactPeriod: String {
         if durationMinutes == 10_080 { return "7d" }
@@ -93,6 +113,13 @@ private struct UsageSnapshot {
     let resetCreditExpiries: [ResetCreditExpiry]
     var fetched = Date()
     var source: String?
+    var accountID: String?
+    var ordinaryUsageAllowed: Bool?
+
+    func availabilityKey(for window: QuotaWindow, provider: Provider) -> String? {
+        guard let accountID, !accountID.isEmpty, window.durationMinutes > 0 else { return nil }
+        return "\(provider.id)/\(accountID)/\(window.durationMinutes)"
+    }
 
     // Values from a window that has since reset are no longer worth showing.
     func isCurrent(at now: Date) -> Bool {
@@ -161,6 +188,12 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
     private let notifications = UNUserNotificationCenter.current()
     private var sentResetCreditAlerts =
         UserDefaults.standard.dictionary(forKey: resetCreditAlertsKey) as? [String: Date] ?? [:]
+    private static let availabilityAlertsKey = "requestedAvailabilityAlerts"
+    private var availabilityAlerts =
+        UserDefaults.standard.dictionary(forKey: availabilityAlertsKey) as? [String: Date] ?? [:] {
+        didSet { UserDefaults.standard.set(availabilityAlerts, forKey: Self.availabilityAlertsKey) }
+    }
+    private var sendingAvailabilityAlerts: Set<String> = []
     private var pendingResetCreditAlerts: Set<String> = []
     private var states: [String: ProviderState] = [:]
     private var refreshing: Set<String> = []
@@ -213,6 +246,7 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                     switch result {
                     case let .success(usage):
                         self.states[provider.id] = .loaded(usage)
+                        self.checkAvailabilityAlerts(usage, for: provider)
                         self.checkResetCreditExpiries(usage.resetCreditExpiries, for: provider)
                     case let .failure(error):
                         // The Claude helper already selected the last reading for this organization.
@@ -234,6 +268,7 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         if enabled {
             refresh([provider])
         } else {
+            availabilityAlerts = availabilityAlerts.filter { !$0.key.hasPrefix(provider.id + "/") }
             states[provider.id] = nil
             render()
         }
@@ -302,17 +337,72 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         return content
     }
 
+    private struct AvailabilityTarget {
+        let provider: Provider
+        let key: String
+        let observed: Date
+    }
+
+    @objc private func requestAvailabilityAlert(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? AvailabilityTarget else { return }
+        withNotificationPermission { [weak self] in
+            guard let self, UserDefaults.standard.bool(forKey: target.provider.enabledKey) else { return }
+            self.availabilityAlerts[target.key] = target.observed
+            if case let .loaded(usage) = self.states[target.provider.id] {
+                self.checkAvailabilityAlerts(usage, for: target.provider)
+            }
+            self.render()
+        }
+    }
+
+    @objc private func cancelAvailabilityAlert(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? AvailabilityTarget else { return }
+        availabilityAlerts.removeValue(forKey: target.key)
+        render()
+    }
+
+    private func checkAvailabilityAlerts(_ usage: UsageSnapshot, for provider: Provider) {
+        let now = Date()
+        guard provider.id != Provider.codex.id || usage.ordinaryUsageAllowed == true else { return }
+        for window in usage.windows {
+            guard let key = usage.availabilityKey(for: window, provider: provider),
+                  let requested = availabilityAlerts[key],
+                  window.confirmsAvailability(after: requested, fetched: usage.fetched, at: now),
+                  sendingAvailabilityAlerts.insert(key).inserted else { continue }
+            let content = UNMutableNotificationContent()
+            content.title = "\(provider.name) \(window.period) quota is available"
+            content.body = "\(window.remainingText) remaining in this window."
+            let request = UNNotificationRequest(identifier: "available-\(key)", content: content, trigger: nil)
+            notifications.add(request) { [weak self] error in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.sendingAvailabilityAlerts.remove(key)
+                    if let error {
+                        NSLog("Could not send quota availability alert: %@", error.localizedDescription)
+                    } else if self.availabilityAlerts[key] == requested {
+                        self.availabilityAlerts.removeValue(forKey: key)
+                    }
+                    self.render()
+                }
+            }
+        }
+    }
+
     @objc private func sendTestNotification() {
+        withNotificationPermission { [weak self] in self?.postTestNotification() }
+    }
+
+    private func withNotificationPermission(_ action: @escaping () -> Void) {
         notifications.getNotificationSettings { [weak self] settings in
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch settings.authorizationStatus {
                 case .authorized, .provisional:
-                    self.postTestNotification()
+                    action()
                 case .notDetermined:
                     self.notifications.requestAuthorization(options: [.alert]) { granted, _ in
                         DispatchQueue.main.async {
-                            if granted { self.postTestNotification() } else { self.showNotificationsOffAlert() }
+                            if granted { action() } else { self.showNotificationsOffAlert() }
                         }
                     }
                 default:
@@ -339,7 +429,7 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Notifications are off for AI Usage"
-        alert.informativeText = "Allow notifications in System Settings to get reset credit alerts."
+        alert.informativeText = "Allow notifications in System Settings to receive quota notifications."
         alert.addButton(withTitle: "Open Settings")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -391,7 +481,9 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                 resetCreditsAvailable: resetCreditsAvailable,
                 resetCreditExpiries: expiryData.compactMap(ResetCreditExpiry.init),
                 fetched: (json["fetchedAt"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? Date(),
-                source: json["source"] as? String
+                source: json["source"] as? String,
+                accountID: json[provider.id == Provider.codex.id ? "accountId" : "organization"] as? String,
+                ordinaryUsageAllowed: json["ordinaryUsageAllowed"] as? Bool
             )
             // A script that could not refresh may still return its last values alongside the reason.
             if let message = json["error"] as? String { throw UsageError(message, last: snapshot) }
@@ -570,7 +662,7 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                         let updated = DateFormatter.localizedString(from: last.fetched, dateStyle: .none, timeStyle: .short)
                         addDetail("Last updated \(updated)", to: menu)
                     }
-                    addUsage(last, of: provider, to: menu, now: now)
+                    addUsage(last, of: provider, to: menu, now: now, refreshSucceeded: false)
                 } else {
                     images.append(placeholderImage(for: provider, text: "⚠︎", color: primary))
                 }
@@ -591,7 +683,7 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                     "\($0.period): \($0.remainingText) remaining. \($0.resetText)"
                 }.joined(separator: ". ")
                 descriptions.append(description)
-                addUsage(usage, of: provider, to: menu, now: now)
+                addUsage(usage, of: provider, to: menu, now: now, refreshSucceeded: true)
             }
             if provider.id == Provider.claude.id {
                 let openUsage = menu.addItem(withTitle: "Open Claude Usage on the Web…", action: #selector(openClaudeUsage), keyEquivalent: "")
@@ -615,7 +707,8 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         item.menu = menu
     }
 
-    private func addUsage(_ usage: UsageSnapshot, of provider: Provider, to menu: NSMenu, now: Date) {
+    private func addUsage(_ usage: UsageSnapshot, of provider: Provider, to menu: NSMenu, now: Date,
+                          refreshSucceeded: Bool) {
         let sameReading = usage.windows.allSatisfy { $0.source == usage.source && $0.observed == usage.fetched }
         if sameReading, let source = usage.source {
             let updated = DateFormatter.localizedString(from: usage.fetched, dateStyle: .short, timeStyle: .short)
@@ -633,6 +726,18 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
             row.addAttribute(.font, value: NSFont.systemFont(ofSize: 13, weight: .semibold), range: valueRange)
             addInformation(row, to: menu)
             addDetail(window.resetText, to: menu)
+            let fresh = refreshSucceeded && window.isFresh(fetched: usage.fetched, at: now)
+            if fresh, let pace = window.weeklyPace(at: now) { addDetail(pace, to: menu) }
+            let canRequest = fresh && window.remaining == 0 &&
+                (provider.id != Provider.codex.id || usage.ordinaryUsageAllowed != nil)
+            if let key = usage.availabilityKey(for: window, provider: provider), canRequest || availabilityAlerts[key] != nil {
+                let armed = availabilityAlerts[key] != nil
+                let title = armed ? "Cancel availability alert" : "Notify me when available again"
+                let action = armed ? #selector(cancelAvailabilityAlert) : #selector(requestAvailabilityAlert)
+                let toggle = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+                toggle.target = self
+                toggle.representedObject = AvailabilityTarget(provider: provider, key: key, observed: window.observed ?? usage.fetched)
+            }
             if !sameReading, let source = window.source, let observed = window.observed {
                 let date = DateFormatter.localizedString(from: observed, dateStyle: .short, timeStyle: .short)
                 addDetail("\(source) · \(date)", to: menu)

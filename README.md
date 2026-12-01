@@ -23,6 +23,8 @@ To start it at login, add it in **System Settings > General > Login Items**.
 ## Usage
 
 - **Bars layout** shows one bar per window and the remaining percentage of the tightest one. **Numbers layout** shows each window's remaining percentage and time to reset.
+- Open the menu to see a daily budget for a fresh 7-day window with a known reset. With 30% left and four days to go, the budget is 7.5% of the weekly quota per day. During the final 24 hours it shows the amount available until reset.
+- When an identified account has an exhausted window, choose **Notify me when available again**. The widget sends one notification after a newer reading confirms that window has quota again. Codex offers this action when its CLI reports the account and its usage permission, and alerts once it also confirms usage is allowed. Requests survive an app restart. Choose **Cancel availability alert** in the menu or turn off tracking for the provider to clear a request.
 - Values turn orange at 20% left and red at 10%.
 - Hover for a summary, or click for reset dates, **Settings**, and **Refresh now**. It refreshes every five minutes.
 - In **Settings**, choose which services to track and the layout, and turn alerts for expiring Codex reset credits on or off.

@@ -101,6 +101,8 @@ def main():
         ]
         print(json.dumps({
             "limits": limits,
+            "accountId": result.get("accountId"),
+            "ordinaryUsageAllowed": result.get("ordinaryUsageAllowed"),
             "resetCreditsAvailable": reset_credits.get("availableCount"),
             "resetCreditExpiries": reset_credit_expiries,
         }))
