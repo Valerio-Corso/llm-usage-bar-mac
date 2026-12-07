@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import UserNotifications
 
 private struct QuotaWindow {
@@ -27,8 +28,10 @@ private struct QuotaWindow {
         remaining > 0 && (observed ?? fetched) > exhaustedReading && isFresh(fetched: fetched, at: now)
     }
 
+    var isWeekly: Bool { durationMinutes == 10_080 }
+
     var period: String {
-        if durationMinutes == 10_080 { return "7-day" }
+        if isWeekly { return "7-day" }
         if durationMinutes > 0 && durationMinutes % 60 == 0 { return "\(durationMinutes / 60)-hour" }
         return "\(durationMinutes)-minute"
     }
@@ -38,12 +41,12 @@ private struct QuotaWindow {
     }
 
     func weeklyPace(at now: Date) -> String? {
-        guard durationMinutes == 10_080, remaining > 0, let resetDate, resetDate > now else { return nil }
+        guard isWeekly, remaining > 0, let resetDate, resetDate > now else { return nil }
         let days = resetDate.timeIntervalSince(now) / 86_400
         if days < 1, let timeLeft = countdown(at: now) { return "\(remainingText) for the final \(timeLeft)" }
         let perDay = remaining / days
         let amount = perDay < 0.1 ? "<0.1%" : String(format: "%.1f%%", perDay)
-        return "Daily budget · \(amount) of weekly quota"
+        return "Even pace · \(amount) of weekly quota per day"
     }
 
     func isFresh(fetched: Date, at now: Date) -> Bool {
@@ -115,6 +118,7 @@ private struct UsageSnapshot {
     var source: String?
     var accountID: String?
     var ordinaryUsageAllowed: Bool?
+    let limitID: String
 
     func availabilityKey(for window: QuotaWindow, provider: Provider) -> String? {
         guard let accountID, !accountID.isEmpty, window.durationMinutes > 0 else { return nil }
@@ -124,6 +128,132 @@ private struct UsageSnapshot {
     // Values from a window that has since reset are no longer worth showing.
     func isCurrent(at now: Date) -> Bool {
         windows.allSatisfy { $0.resetDate.map { $0 > now } ?? true }
+    }
+}
+
+private struct DailyQuotaUsage: Codable {
+    struct Reading: Codable, Equatable {
+        let date: Date
+        let remaining: Double
+
+        init(_ window: QuotaWindow, fetched: Date) {
+            date = window.observed ?? fetched
+            remaining = window.remaining
+        }
+    }
+
+    let accountID: String
+    let limitID: String
+    let resetDate: Date
+    let dayStart: Date
+    let baseline: Reading
+    let target: Double
+    var latest: Reading
+
+    var used: Double { baseline.remaining - latest.remaining }
+
+    static func percent(_ value: Double) -> String {
+        if value > 0 && value < 0.1 { return "<0.1%" }
+        let digits = (value * 10).rounded().truncatingRemainder(dividingBy: 10) == 0 ? 0 : 1
+        return String(format: "%.*f%%", digits, value)
+    }
+
+    var title: String {
+        let dayEnd = Calendar.current.dateInterval(of: .day, for: dayStart)?.end
+        let cutoff = dayEnd.map { $0 <= resetDate } == true ? "00:00" : "reset"
+        let targetText = "\(Self.percent(target)) target until \(cutoff)"
+        let usageText = "\(Self.percent(used)) used"
+        let start = Self.trackingStart(for: baseline, dayStart: dayStart)
+        if start == dayStart { return "\(usageText) today · \(targetText)" }
+        let time = DateFormatter.localizedString(from: start, dateStyle: .none, timeStyle: .short)
+        return "\(usageText) since \(time) · \(targetText)"
+    }
+
+    private static func trackingStart(for baseline: Reading, dayStart: Date) -> Date {
+        // A reading in the first displayed minute approximates the balance at midnight.
+        return baseline.date.timeIntervalSince(dayStart) < 60 ? dayStart : baseline.date
+    }
+
+    var overageText: String? {
+        guard used > target else { return nil }
+        let over = used - target
+        let points = over < 0.1 ? "<0.1" : String(format: "%.1f", over)
+        return "\(points) points over target"
+    }
+
+    func matches(_ window: QuotaWindow, usage: UsageSnapshot, at now: Date) -> Bool {
+        matchesWindow(window, usage: usage) &&
+            dayStart == Calendar.current.startOfDay(for: now) &&
+            latest == Reading(window, fetched: usage.fetched)
+    }
+
+    private func matchesWindow(_ window: QuotaWindow, usage: UsageSnapshot) -> Bool {
+        accountID == usage.accountID && limitID == usage.limitID && resetDate == window.resetDate
+    }
+
+    static func record(_ window: QuotaWindow, usage: UsageSnapshot, at now: Date,
+                       previous: DailyQuotaUsage?) -> DailyQuotaUsage? {
+        guard window.isWeekly, window.isFresh(fetched: usage.fetched, at: now),
+              let accountID = usage.accountID, !accountID.isEmpty,
+              let resetDate = window.resetDate else { return nil }
+        let reading = Reading(window, fetched: usage.fetched)
+        guard let day = Calendar.current.dateInterval(of: .day, for: reading.date) else { return nil }
+
+        var baseline = reading
+        if var previous, previous.matchesWindow(window, usage: usage) {
+            guard reading.date > previous.latest.date else { return nil }
+            if reading.remaining <= previous.latest.remaining {
+                if previous.dayStart == day.start {
+                    previous.latest = reading
+                    return previous
+                }
+                // A poll straddling midnight estimates the balance at the start of the day.
+                if previous.latest.date < day.start,
+                   reading.date.timeIntervalSince(previous.latest.date) < 15 * 60 {
+                    baseline = previous.latest
+                }
+            }
+        }
+
+        let start = trackingStart(for: baseline, dayStart: day.start)
+        let end = min(day.end, resetDate)
+        let target = baseline.remaining * end.timeIntervalSince(start) / resetDate.timeIntervalSince(start)
+        return DailyQuotaUsage(accountID: accountID, limitID: usage.limitID, resetDate: resetDate,
+                               dayStart: day.start, baseline: baseline, target: target, latest: reading)
+    }
+}
+
+private final class DailyQuotaBar: NSView {
+    // The target marker leaves room on the same scale for seeing usage exceed it.
+    private let targetPosition: CGFloat = 0.6
+    private let usageRatio: CGFloat
+
+    init(_ daily: DailyQuotaUsage) {
+        usageRatio = CGFloat(daily.used / daily.target)
+        super.init(frame: NSRect(x: 0, y: 0, width: 270, height: 14))
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let track = bounds.insetBy(dx: 14, dy: 3)
+        let trackPath = NSBezierPath(roundedRect: track, xRadius: 4, yRadius: 4)
+        NSColor.labelColor.withAlphaComponent(0.14).setFill()
+        trackPath.fill()
+
+        NSGraphicsContext.saveGraphicsState()
+        trackPath.addClip()
+        if usageRatio > 0 {
+            let fillWidth = track.width * min(1, targetPosition * usageRatio)
+            let fill = NSRect(x: track.minX, y: track.minY, width: fillWidth, height: track.height)
+            let color: NSColor = usageRatio > 1 ? .systemRed : usageRatio >= 0.8 ? .systemOrange : .systemBlue
+            color.setFill()
+            NSBezierPath(roundedRect: fill, xRadius: 4, yRadius: 4).fill()
+        }
+        NSColor.labelColor.setFill()
+        NSBezierPath.fill(NSRect(x: track.minX + track.width * targetPosition - 1,
+                                 y: track.minY, width: 2, height: track.height))
+        NSGraphicsContext.restoreGraphicsState()
     }
 }
 
@@ -181,13 +311,16 @@ private enum ProviderState {
     }
 }
 
-private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation {
     private static let resetCreditAlertsKey = "sentResetCreditExpiryAlerts"
     private static let alertsEnabledKey = "resetCreditAlertsEnabled"
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let notifications = UNUserNotificationCenter.current()
     private var sentResetCreditAlerts =
         UserDefaults.standard.dictionary(forKey: resetCreditAlertsKey) as? [String: Date] ?? [:]
+    private static let dailyUsageKey = "dailyQuotaUsage"
+    private var dailyUsage = UserDefaults.standard.data(forKey: dailyUsageKey)
+        .flatMap { try? JSONDecoder().decode([String: DailyQuotaUsage].self, from: $0) } ?? [:]
     private static let availabilityAlertsKey = "requestedAvailabilityAlerts"
     private var availabilityAlerts =
         UserDefaults.standard.dictionary(forKey: availabilityAlertsKey) as? [String: Date] ?? [:] {
@@ -246,6 +379,7 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                     switch result {
                     case let .success(usage):
                         self.states[provider.id] = .loaded(usage)
+                        self.recordDailyUsage(usage, for: provider)
                         self.checkAvailabilityAlerts(usage, for: provider)
                         self.checkResetCreditExpiries(usage.resetCreditExpiries, for: provider)
                     case let .failure(error):
@@ -259,6 +393,18 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
             }
         }
         render()
+    }
+
+    private func recordDailyUsage(_ usage: UsageSnapshot, for provider: Provider) {
+        guard let weekly = usage.windows.first(where: { $0.isWeekly }),
+              let recorded = DailyQuotaUsage.record(weekly, usage: usage, at: Date(),
+                                                   previous: dailyUsage[provider.id]) else { return }
+        dailyUsage[provider.id] = recorded
+        do {
+            UserDefaults.standard.set(try JSONEncoder().encode(dailyUsage), forKey: Self.dailyUsageKey)
+        } catch {
+            NSLog("Could not save daily quota usage: %@", error.localizedDescription)
+        }
     }
 
     @objc private func toggleProvider(_ sender: NSMenuItem) {
@@ -469,7 +615,8 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
             }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let limits = json["limits"] as? [String: [String: Any]],
-                  let limit = limits[provider.id] ?? limits.values.first else {
+                  let limitID = limits[provider.id] == nil ? limits.keys.first : provider.id,
+                  let limit = limits[limitID] else {
                 throw UsageError("No \(provider.name) quota was returned")
             }
             let windows = [QuotaWindow(limit["primary"]), QuotaWindow(limit["secondary"])].compactMap { $0 }
@@ -483,7 +630,8 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
                 fetched: (json["fetchedAt"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? Date(),
                 source: json["source"] as? String,
                 accountID: json[provider.id == Provider.codex.id ? "accountId" : "organization"] as? String,
-                ordinaryUsageAllowed: json["ordinaryUsageAllowed"] as? Bool
+                ordinaryUsageAllowed: json["ordinaryUsageAllowed"] as? Bool,
+                limitID: limitID
             )
             // A script that could not refresh may still return its last values alongside the reason.
             if let message = json["error"] as? String { throw UsageError(message, last: snapshot) }
@@ -717,7 +865,8 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         for window in usage.windows {
             let rowParagraph = NSMutableParagraphStyle()
             rowParagraph.tabStops = [NSTextTab(textAlignment: .right, location: 230)]
-            let row = NSMutableAttributedString(string: "\(window.period)\t\(window.remainingText) left", attributes: [
+            let period = window.isWeekly ? "Weekly quota" : window.period
+            let row = NSMutableAttributedString(string: "\(period)\t\(window.remainingText) left", attributes: [
                 .font: NSFont.systemFont(ofSize: 13),
                 .foregroundColor: NSColor.labelColor,
                 .paragraphStyle: rowParagraph
@@ -727,7 +876,13 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
             addInformation(row, to: menu)
             addDetail(window.resetText, to: menu)
             let fresh = refreshSucceeded && window.isFresh(fetched: usage.fetched, at: now)
-            if fresh, let pace = window.weeklyPace(at: now) { addDetail(pace, to: menu) }
+            if fresh, window.isWeekly {
+                if let daily = dailyUsage[provider.id], daily.matches(window, usage: usage, at: now) {
+                    if daily.target > 0 { addDailyUsage(daily, to: menu) }
+                } else if let pace = window.weeklyPace(at: now) {
+                    addDetail(pace, to: menu)
+                }
+            }
             let canRequest = fresh && window.remaining == 0 &&
                 (provider.id != Provider.codex.id || usage.ordinaryUsageAllowed != nil)
             if let key = usage.availabilityKey(for: window, provider: provider), canRequest || availabilityAlerts[key] != nil {
@@ -761,6 +916,15 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         }
     }
 
+    private func addDailyUsage(_ daily: DailyQuotaUsage, to menu: NSMenu) {
+        addInformation(NSAttributedString(string: daily.title, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: NSColor.labelColor
+        ]), to: menu)
+        addInformationView(DailyQuotaBar(daily), title: "", to: menu)
+        if let overage = daily.overageText { addDetail(overage, to: menu) }
+    }
+
     private func addDetail(_ text: String, to menu: NSMenu) {
         addInformation(NSAttributedString(string: text, attributes: [
             .font: NSFont.systemFont(ofSize: 11),
@@ -778,7 +942,11 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         label.frame = NSRect(x: 14, y: (height - size.height) / 2, width: width - 28, height: size.height)
         label.autoresizingMask = [.width]
         view.addSubview(label)
-        let information = NSMenuItem(title: text.string, action: nil, keyEquivalent: "")
+        addInformationView(view, title: text.string, to: menu)
+    }
+
+    private func addInformationView(_ view: NSView, title: String, to menu: NSMenu) {
+        let information = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         information.isEnabled = false
         information.view = view
         menu.addItem(information)
@@ -799,6 +967,51 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         let quitItem = NSMenuItem(title: "Quit AI Usage", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if #available(macOS 13, *), menuItem.action == #selector(toggleLaunchAtLogin) {
+            let status = SMAppService.mainApp.status
+            menuItem.title = status == .requiresApproval ? "Approve launch at login…" : "Launch at login"
+            menuItem.state = status == .enabled ? .on : .off
+        }
+        return true
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        guard #available(macOS 13, *) else {
+            // Big Sur and Monterey manage login items in Users & Groups.
+            let pane = URL(fileURLWithPath: "/System/Library/PreferencePanes/Accounts.prefPane")
+            if !NSWorkspace.shared.open(pane) {
+                let alert = NSAlert()
+                alert.messageText = "Open Users & Groups in System Preferences"
+                alert.informativeText = "Select your account, then add or remove AI Usage under Login Items."
+                alert.runModal()
+            }
+            return
+        }
+
+        let service = SMAppService.mainApp
+        do {
+            switch service.status {
+            case .enabled:
+                try service.unregister()
+            case .requiresApproval:
+                SMAppService.openSystemSettingsLoginItems()
+            default:
+                try service.register()
+                if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+            }
+        } catch {
+            if service.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            } else {
+                let alert = NSAlert(error: error)
+                alert.messageText = "Couldn’t change Launch at login"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+            }
+        }
     }
 
     private func settingsMenu() -> NSMenu {
@@ -826,6 +1039,10 @@ private final class UsageApp: NSObject, NSApplicationDelegate, UNUserNotificatio
         let test = NSMenuItem(title: "Send test notification", action: #selector(sendTestNotification), keyEquivalent: "")
         test.target = self
         menu.addItem(test)
+        menu.addItem(.separator())
+        let login = menu.addItem(withTitle: "Launch at login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        login.target = self
+        if #unavailable(macOS 13) { login.title = "Manage login items in Users & Groups…" }
         return menu
     }
 

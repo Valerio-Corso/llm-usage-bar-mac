@@ -18,12 +18,12 @@ Requirements:
 - For Codex: the ChatGPT desktop app (with Codex) signed in
 - `/usr/bin/python3` (macOS offers to install it on first use)
 
-To start it at login, add it in **System Settings > General > Login Items**.
+To start the widget when you sign in, turn on **Settings → Launch at login** in its menu. If macOS asks for approval, allow AI Usage in Login Items. On macOS 11–12, choose **Settings → Manage login items in Users & Groups…**, select your account, and add AI Usage under **Login Items**.
 
 ## Usage
 
 - **Bars layout** shows one bar per window and the remaining percentage of the tightest one. **Numbers layout** shows each window's remaining percentage and time to reset.
-- Open the menu to see a daily budget for a fresh 7-day window with a known reset. With 30% left and four days to go, the budget is 7.5% of the weekly quota per day. During the final 24 hours it shows the amount available until reset.
+- Open the menu to see how much of your weekly quota you've used today. The marker shows how much you can use if you spread your quota evenly until reset. It stays fixed for the local day. The bar turns orange at 80% of that target and red above it. The widget estimates the midnight balance from readings close to midnight. If the widget misses midnight or the weekly quota resets, it shows usage since the first fresh reading.
 - When an identified account has an exhausted window, choose **Notify me when available again**. The widget sends one notification after a newer reading confirms that window has quota again. Codex offers this action when its CLI reports the account and its usage permission, and alerts once it also confirms usage is allowed. Requests survive an app restart. Choose **Cancel availability alert** in the menu or turn off tracking for the provider to clear a request.
 - Values turn orange at 20% left and red at 10%.
 - Hover for a summary, or click for reset dates, **Settings**, and **Refresh now**. It refreshes every five minutes.
