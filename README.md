@@ -23,12 +23,21 @@ To start the widget when you sign in, turn on **Settings → Launch at login** i
 ## Usage
 
 - **Bars layout** shows one bar per window and the remaining percentage of the tightest one. **Numbers layout** shows each window's remaining percentage and time to reset.
-- Open the menu to see how much of your weekly quota you've used today. The marker shows how much you can use if you spread your quota evenly until reset. The widget saves the target for the local day, including across relaunches. The bar turns orange at 80% of that target and red above it. A saved reading shortly before midnight can serve as the starting balance even if the next reading comes hours later. If tracking starts partway through the day, the widget estimates the full-day target using the first available balance. Only usage observed since that reading counts toward the estimate.
 - When an identified account has an exhausted window, choose **Notify me when available again**. The widget sends one notification after a newer reading confirms that window has quota again. Codex offers this action when its CLI reports the account and its usage permission, and alerts once it also confirms usage is allowed. Requests survive an app restart. Choose **Cancel availability alert** in the menu or turn off tracking for the provider to clear a request.
 - Values turn orange at 20% left and red at 10%.
 - Hover for a summary, or click for reset dates, **Settings**, and **Refresh now**. It refreshes every five minutes.
 - In **Settings**, choose which services to track and the layout, and turn alerts for expiring Codex reset credits on or off.
 - A dimmed value with `⚠` means the last refresh failed. The menu says why.
+
+### Daily target
+
+The bar fills as you use your weekly quota. The marker is today's target, calculated by spreading the available quota evenly until the weekly reset. The fill turns orange at 80% of the target and red when you exceed it.
+
+<img src="docs/daily-target-menu.png" width="318" alt="Expanded menu showing 14.4% left in the Codex daily target and 15.9% left in the Claude daily target until midnight">
+
+The widget saves the target and quota readings locally. If your target is 15% of the weekly quota and you use 2 percentage points at 01:00, reopening at noon still shows 2% used, leaving 13 percentage points if you haven't used any more. A new local day gets a new target.
+
+A reading close to midnight can serve as the starting balance. If the first available reading is later, **Est. daily target** shows the estimated full-day budget left after deducting usage observed since that reading.
 
 ### Claude usage sources
 
