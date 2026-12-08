@@ -144,10 +144,20 @@ private struct DailyQuotaUsage: Codable {
 
     let accountID: String
     let limitID: String
-    let resetDate: Date
+    var resetDate: Date
     let dayStart: Date
     let baseline: Reading
-    let target: Double
+    private var fullDayTarget: Double?
+
+    var target: Double {
+        // Older saved readings contain a prorated target. Recover the full-day estimate from their baseline.
+        fullDayTarget ?? Self.dailyTarget(balance: baseline.remaining, start: dayStart, reset: resetDate)
+    }
+
+    private static func dailyTarget(balance: Double, start: Date, reset: Date) -> Double {
+        let midnight = Calendar.current.dateInterval(of: .day, for: start)?.end ?? reset
+        return balance * min(midnight, reset).timeIntervalSince(start) / reset.timeIntervalSince(start)
+    }
     var latest: Reading
 
     var used: Double { baseline.remaining - latest.remaining }
@@ -161,12 +171,11 @@ private struct DailyQuotaUsage: Codable {
     var title: String {
         let dayEnd = Calendar.current.dateInterval(of: .day, for: dayStart)?.end
         let cutoff = dayEnd.map { $0 <= resetDate } == true ? "00:00" : "reset"
-        let targetText = "\(Self.percent(target)) target until \(cutoff)"
-        let usageText = "\(Self.percent(used)) used"
-        let start = Self.trackingStart(for: baseline, dayStart: dayStart)
-        if start == dayStart { return "\(usageText) today · \(targetText)" }
-        let time = DateFormatter.localizedString(from: start, dateStyle: .none, timeStyle: .short)
-        return "\(usageText) since \(time) · \(targetText)"
+        if Self.trackingStart(for: baseline, dayStart: dayStart) == dayStart {
+            return "\(Self.percent(used)) used today · \(Self.percent(target)) target until \(cutoff)"
+        }
+        let remaining = max(0, target - used)
+        return "Est. daily target · \(Self.percent(remaining)) left until \(cutoff)"
     }
 
     private static func trackingStart(for baseline: Reading, dayStart: Date) -> Date {
@@ -182,13 +191,13 @@ private struct DailyQuotaUsage: Codable {
     }
 
     func matches(_ window: QuotaWindow, usage: UsageSnapshot, at now: Date) -> Bool {
-        matchesWindow(window, usage: usage) &&
+        matchesLimit(usage) && resetDate == window.resetDate &&
             dayStart == Calendar.current.startOfDay(for: now) &&
             latest == Reading(window, fetched: usage.fetched)
     }
 
-    private func matchesWindow(_ window: QuotaWindow, usage: UsageSnapshot) -> Bool {
-        accountID == usage.accountID && limitID == usage.limitID && resetDate == window.resetDate
+    private func matchesLimit(_ usage: UsageSnapshot) -> Bool {
+        accountID == usage.accountID && limitID == usage.limitID
     }
 
     static func record(_ window: QuotaWindow, usage: UsageSnapshot, at now: Date,
@@ -200,26 +209,29 @@ private struct DailyQuotaUsage: Codable {
         guard let day = Calendar.current.dateInterval(of: .day, for: reading.date) else { return nil }
 
         var baseline = reading
-        if var previous, previous.matchesWindow(window, usage: usage) {
+        if var previous, previous.matchesLimit(usage) {
             guard reading.date > previous.latest.date else { return nil }
-            if reading.remaining <= previous.latest.remaining {
+            // Small changes to a future reset time can come from the provider's estimate.
+            let sameWindow = reading.date < previous.resetDate &&
+                abs(resetDate.timeIntervalSince(previous.resetDate)) <= 2 * 60
+            if sameWindow, reading.remaining <= previous.latest.remaining {
                 if previous.dayStart == day.start {
+                    previous.fullDayTarget = previous.target
+                    previous.resetDate = resetDate
                     previous.latest = reading
                     return previous
                 }
-                // A poll straddling midnight estimates the balance at the start of the day.
-                if previous.latest.date < day.start,
-                   reading.date.timeIntervalSince(previous.latest.date) < 15 * 60 {
+                // A saved reading near midnight still estimates the starting balance after a relaunch.
+                let secondsBeforeMidnight = day.start.timeIntervalSince(previous.latest.date)
+                if secondsBeforeMidnight > 0, secondsBeforeMidnight < 15 * 60 {
                     baseline = previous.latest
                 }
             }
         }
 
-        let start = trackingStart(for: baseline, dayStart: day.start)
-        let end = min(day.end, resetDate)
-        let target = baseline.remaining * end.timeIntervalSince(start) / resetDate.timeIntervalSince(start)
+        let target = dailyTarget(balance: baseline.remaining, start: day.start, reset: resetDate)
         return DailyQuotaUsage(accountID: accountID, limitID: usage.limitID, resetDate: resetDate,
-                               dayStart: day.start, baseline: baseline, target: target, latest: reading)
+                               dayStart: day.start, baseline: baseline, fullDayTarget: target, latest: reading)
     }
 }
 
