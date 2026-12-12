@@ -64,6 +64,17 @@ class ClaudeUsageTests(unittest.TestCase):
         self.assertEqual(result["limits"]["claude"]["secondary"]["resetsAt"], NOW + 86400)
         self.remote.assert_not_called()
 
+    def test_current_desktop_queries_supersede_stale_plan_report(self):
+        self.history(86400)
+        self.cache_report(3600)
+        for query in ("?via=plan&pace=1", "?cedar_ember=1&skip_spend=1"):
+            with self.subTest(query=query):
+                path = self.cache_report(10, query)
+                result = usage.current_usage({})
+                self.assertEqual((result["source"], result["fetchedAt"]), ("Claude Desktop", NOW - 10))
+                self.remote.assert_not_called()
+                path.unlink()
+
     def test_corrupt_entry_falls_back_to_history_without_guessing_resets(self):
         self.history(60)
         path = self.cache_report(10)

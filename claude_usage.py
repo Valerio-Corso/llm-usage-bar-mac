@@ -125,7 +125,7 @@ def local_readings(sample, org, last):
     if isinstance(last, dict) and last.get("organization") == org:
         yield last
     if org:
-        for query in ("?via=plan", ""):
+        for query in ("?via=plan&pace=1", "?cedar_ember=1&skip_spend=1", "?via=plan", ""):
             report = cached_response(org, query)
             if report:
                 fetched, usage = report

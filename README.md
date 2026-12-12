@@ -57,7 +57,7 @@ The widget selects the latest usable reading for each window in the organization
 
 ## Privacy
 
-- **Claude** reads local usage history, two organization-specific Desktop cache entries, and Claude Code's organization and status-line reading when available. The network fallback uses Claude Code's saved sign-in (Keychain item `Claude Code-credentials` or `~/.claude/.credentials.json`) to call `api.anthropic.com/api/oauth/usage`.
+- **Claude** reads local usage history, organization-specific Desktop usage cache entries, and Claude Code's organization and status-line reading when available. The network fallback uses Claude Code's saved sign-in (Keychain item `Claude Code-credentials` or `~/.claude/.credentials.json`) to call `api.anthropic.com/api/oauth/usage`.
 - **Codex**: asks the local Codex CLI that ships with the ChatGPT app.
 - It makes no other network requests and collects no analytics. Cached values live in `~/Library/Caches/AI Usage`.
 

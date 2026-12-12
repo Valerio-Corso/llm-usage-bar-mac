@@ -1,4 +1,4 @@
-"""Read the two known Claude Desktop usage responses from Chromium's Simple Cache."""
+"""Read Claude Desktop usage responses from Chromium's Simple Cache."""
 
 import ctypes
 import hashlib
